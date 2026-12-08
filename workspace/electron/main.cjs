@@ -33,6 +33,8 @@ const { attachSubscriptionChild, subscriptionControl } = require("./subscription
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { createMobileAccess } = require("./mobile-access.cjs");
+const { isBackgroundLaunch, relaunchArgs, secondInstanceAction, shouldReturnToBackground } = require("./background-mode.cjs");
+const { launchIcon, launchOnStartupStatus, syncLaunchOnStartup } = require("./launch-on-startup.cjs");
 const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
@@ -91,12 +93,24 @@ function applyChrome(win) {
 
 /** The packaged standalone server (extraResources → Resources/server).
  *  In dev LH_DEV_URL short-circuits everything: no spawn, no packaging —
- *  the window points at the running `next dev` server (full HMR). */
+ *  the window points at the running `next dev` server (full HMR).
+ *  Unpackaged `--background` uses a built checkout standalone when present. */
 function serverEntry() {
+	if (!app.isPackaged) {
+		const checkout = path.join(__dirname, "..", ".next", "standalone", "server.js");
+		if (fs.existsSync(checkout)) return checkout;
+	}
 	// extraResources ships the whole .next payload under server/standalone/
 	// (copied from .next with an explicit filter — see electron-builder.yml).
 	return path.join(process.resourcesPath, "server", "standalone", "server.js");
 }
+
+// Background Mobile Access mode (`--background`): set during the
+// single-instance boot path below, before main() runs.
+let backgroundLaunch = false;
+let relaunching = false;
+let quitRequested = false;
+let relaunchAs = () => {};
 
 // ─── Single instance: two instances would fight over the data dir ─────────
 // ─── Browser-service helper (Wave E stage 3, owner 2026-10-10) ────────
@@ -152,18 +166,51 @@ if (process.argv.includes("--browser-service")) {
 		app.setPath("userData", `${app.getPath("userData")}-dev`);
 	}
 
+	// Sign-in starts the phone server with --background (no window). Same
+	// process, same lock and data dir as the desktop app — never a second writer.
+	backgroundLaunch = isBackgroundLaunch(process.argv);
+	if (backgroundLaunch) {
+		app.disableHardwareAcceleration();
+		app.dock?.hide();
+	}
+	const instanceRequest = { background: backgroundLaunch };
+	// Relaunches name the app folder explicitly: checkout starts as `electron .`.
+	const launchArgv = app.isPackaged
+		? process.argv
+		: [process.argv[0], typeof app.getAppPath === "function" ? app.getAppPath() : path.join(__dirname, ".."), ...process.argv.slice(2)];
+	const HANDOFF_ACK_MS = 1000;
+	relaunchAs = (mode) => {
+		if (relaunching) return;
+		relaunching = true;
+		log(`relaunch as ${mode}`);
+		app.relaunch({ args: relaunchArgs(launchArgv, mode) });
+		app.quit();
+	};
+
 	// The whole normal boot — lock included — lives in this else: a helper is
 	// a SECOND instance of this very binary on purpose (the running app owns
 	// the lock), so it must never reach this check.
-	if (!app.requestSingleInstanceLock()) {
+	if (!app.requestSingleInstanceLock(instanceRequest)) {
 		if (checkoutNode) reportCheckout(new Error("A LearnHarness development desktop is already open."));
 		else app.quit();
 	} else {
-		app.on("second-instance", () => {
+		app.on("second-instance", (_event, _argv, _directory, additionalData) => {
+			const request = additionalData && typeof additionalData === "object" ? additionalData : undefined;
+			const action = secondInstanceAction(backgroundLaunch, request);
+			if (action === "ignore") return;
+			if (action === "hand-off") {
+				// Wait for Chromium to acknowledge the new launch first. An idle
+				// server that quits immediately would race the relaunch for the lock.
+				setTimeout(() => relaunchAs("desktop"), HANDOFF_ACK_MS);
+				return;
+			}
 			const win = BrowserWindow.getAllWindows()[0];
 			if (win) {
 				if (win.isMinimized()) win.restore();
+				win.show();
 				win.focus();
+			} else if (reopenWindow) {
+				reopenWindow();
 			}
 		});
 		if (checkoutNode) {
@@ -182,6 +229,8 @@ let subscriptionChild = null;
 let desktopAPISecret = null;
 let reopenWindow = null;
 const trustedAppWindows = new Set();
+/** Mirrors mobile-access.json for window-close → background decisions. */
+let mobileAccessEnabled = false;
 
 // A GUI shell must never die to a stray exception (EPIPE dialogs, a race
 // in an event handler): the window + child server are the product, and
@@ -704,12 +753,28 @@ async function main() {
 	app.on("window-all-closed", () => {
 		chatgpt?.pause();
 		subscriptions?.pause();
+		// A quit (SIGTERM, menu Quit, hand-off relaunch) finishes as a quit —
+		// never bounce back into the background server from an intentional shutdown.
+		if (relaunching || quitRequested) {
+			app.quit();
+			return;
+		}
+		// The background server owns no window; stray hidden windows must not stop it.
+		if (backgroundLaunch) return;
+		if (shouldReturnToBackground({
+			platform: process.platform,
+			signInEntry: launchOnStartupStatus(app, { icon: launchIcon(app, __dirname) }).enabled,
+			mobileAccess: mobileAccessEnabled,
+		})) {
+			relaunchAs("background");
+			return;
+		}
 		// macOS convention: the app stays resident, reactivated from the Dock.
 		if (process.platform !== "darwin") app.quit();
 	});
 
 	// The child must not outlive us — cover every quit path.
-	app.on("before-quit", killServer);
+	app.on("before-quit", () => { quitRequested = true; killServer(); });
 	process.on("exit", killServer);
 	process.on("SIGHUP", killServer);
 
@@ -752,6 +817,17 @@ async function main() {
 	const devUrl = process.env.LH_DEV_URL;
 	const url = devUrl ?? `http://127.0.0.1:${await freePort()}`;
 	if (!devUrl) {
+		if (!fs.existsSync(serverEntry())) {
+			const message = app.isPackaged
+				? `Packaged server missing: ${serverEntry()}`
+				: `Background Mobile Access needs a built standalone server at ${serverEntry()}. Run npm run build && node scripts/build-server.mjs, or start from a packaged install.`;
+			log(message);
+			if (backgroundLaunch) {
+				app.exit(1);
+				return;
+			}
+			throw new Error(message);
+		}
 		desktopAPISecret = randomBytes(32).toString("hex");
 		const ownedOrigin = new URL(url).origin;
 		// All URLs, not only /api: remove the header again on external redirects.
@@ -846,17 +922,25 @@ async function main() {
 		BrowserWindow, dialog, trustedAppWindows, origin: new URL(url).origin,
 	}));
 
-	installMenu();
+	if (!backgroundLaunch) installMenu();
 
 	// Auto-update (Wave C): wire the updater before the window so the
 	// banner channel is live from first paint; the first check and the 24h
 	// interval fire after it below. setupAutoUpdater's contract: failures
-	// are log lines — this can never block boot.
-	setupAutoUpdater();
+	// are log lines — this can never block boot. Background mode skips it:
+	// there is no window to show a banner, and a quiet phone server should
+	// not download updates on its own.
+	if (!backgroundLaunch) setupAutoUpdater();
+	const profileDir = serverDataDir({
+		devUrl, env: process.env, packagedDataDir: DATA_DIR(), repoRoot: path.join(__dirname, ".."),
+	});
+	const startupIcon = launchIcon(app, __dirname);
+	const mobilePort = Number(process.env.LH_MOBILE_PORT);
+	const mobileDirectPort = Number(process.env.LH_MOBILE_DIRECT_PORT);
 	const mobile = createMobileAccess({
 		app, BrowserWindow, session, origin: url, desktopSecret: desktopAPISecret,
 		openExternal: openExternalLink,
-		directory: serverDataDir({ devUrl, env: process.env, packagedDataDir: DATA_DIR(), repoRoot: path.join(__dirname, "..") }),
+		directory: profileDir,
 		appearance: () => chromeColors(appearance).color,
 		openWebBrowser: action => openWebSubscriptionBrowser(action, new URL(url).origin, { openExternal: target => shell.openExternal(target) }),
 		nativeControl: async command => {
@@ -870,8 +954,31 @@ async function main() {
 			if (op === "install") { setTimeout(() => installUpdateNow(), 250); return null; }
 			throw new Error("Unsupported update control.");
 		},
+		// Enabling Mobile Access installs the sign-in entry so the phone
+		// server starts at login with no window; disabling removes it.
+		onEnabledChange: (enabled) => {
+			mobileAccessEnabled = enabled === true;
+			syncLaunchOnStartup(app, mobileAccessEnabled, { icon: startupIcon, log });
+		},
+		...(Number.isInteger(mobilePort) && mobilePort > 0 && mobilePort <= 65535 ? { port: mobilePort } : {}),
+		...(Number.isInteger(mobileDirectPort) && mobileDirectPort > 0 && mobileDirectPort <= 65535 ? { directPort: mobileDirectPort } : {}),
 	});
 	await mobile.initialize();
+	mobileAccessEnabled = mobile.status().enabled === true;
+	// Repair the sign-in entry after updates move the binary/app path.
+	if (mobileAccessEnabled) syncLaunchOnStartup(app, true, { icon: startupIcon, log });
+
+	if (backgroundLaunch) {
+		if (!mobileAccessEnabled) {
+			log("background: Mobile Access is off — nothing to serve at sign-in");
+			app.quit();
+			return;
+		}
+		const direct = mobile.directAddress();
+		log(`background: Mobile Access listening${direct ? ` (direct 127.0.0.1:${direct.port})` : ""}. Open LearnHarness to show the desktop.`);
+		return;
+	}
+
 	ipcMain.handle("lh:mobile:control", async (event, command) => {
 		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) throw new Error("Untrusted desktop request.");
 		if (command?.op === "status") return mobile.status();

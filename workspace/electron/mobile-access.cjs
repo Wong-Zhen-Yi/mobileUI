@@ -131,7 +131,7 @@ async function commandBody(request) {
 	return value;
 }
 
-function createMobileAccess({ app, BrowserWindow, session, origin, directory, desktopSecret, appearance, nativeControl, updateControl, openWebBrowser, openExternal = () => {}, readTailnet: read = readTailnet, port = LOCAL_PORT, directPort = DIRECT_LOCAL_PORT }) {
+function createMobileAccess({ app, BrowserWindow, session, origin, directory, desktopSecret, appearance, nativeControl, updateControl, openWebBrowser, openExternal = () => {}, readTailnet: read = readTailnet, port = LOCAL_PORT, directPort = DIRECT_LOCAL_PORT, onEnabledChange = () => {} }) {
 	const upstream = new URL(origin);
 	const setting = path.join(directory, "mobile-access.json");
 	let enabled = false, tailnet = null, issue = "", directIssue = "", remoteServer, direct, previewServer, previewWindow, localOrigin, refreshing, timer;
@@ -266,6 +266,7 @@ function createMobileAccess({ app, BrowserWindow, session, origin, directory, de
 			if (!next && remoteServer) { stopDirectListener(); remoteServer.close(); if (!deferDisconnect) disconnect(); remoteServer = undefined; }
 			if (timer) clearInterval(timer);
 			if (next) { timer = setInterval(() => { void refresh(); }, 15000); timer.unref(); }
+			try { onEnabledChange(next); } catch { /* launch-on-startup must not block the gateway */ }
 			return status();
 		});
 		queue = change.catch(() => {});

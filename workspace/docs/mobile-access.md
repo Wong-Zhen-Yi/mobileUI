@@ -1,6 +1,6 @@
 # Use LearnHarness on an iPhone
 
-The phone browser uses the running desktop app's server, models, settings, graph, plugins, and saved sessions. Keep LearnHarness open on the PC. The interface follows the current theme and adapts to portrait, landscape, safe areas, and the on-screen keyboard.
+The phone browser uses the PC's LearnHarness server, models, settings, graph, plugins, and saved sessions. The interface follows the current theme and adapts to portrait, landscape, safe areas, and the on-screen keyboard.
 
 ## Connect through Tailscale
 
@@ -20,11 +20,27 @@ While Mobile Access is on and the direct link is ready, the home page also shows
 
 Traffic still travels inside Tailscale's encrypted connection, but the page itself is plain HTTP, so the browser may label it not secure, and browser features that need a secure context (such as the browser clipboard API) are unavailable on the phone. Tailscale passes each connection's tailnet address to LearnHarness using the PROXY protocol. LearnHarness accepts a connection only from untagged, unexpired devices on the PC's account, and it checks that list on every request. The gateway requires the same Tailscale user as the PC; Funnel and tagged-device identity are not supported.
 
-Turn **Mobile Access** off to stop phone connections and close active streams. The preference is remembered on this PC, and an enabled gateway starts when the desktop app starts. Remove only this Tailscale endpoint with:
+Turn **Mobile Access** off to stop phone connections and close active streams. The preference is remembered on this PC. Remove only this Tailscale endpoint with:
 
 ```sh
 tailscale serve --tcp=9081 off
 ```
+
+## Start only the phone server at sign-in
+
+Enabling Mobile Access also installs a login startup entry on **Linux** (`~/.config/autostart/learnharness-mobile.desktop`) and **Windows** (Startup apps). At sign-in that entry runs LearnHarness with `--background`: no window, only the learning server and the Mobile Access gateway (ports `4397` / `4398`, with Tailscale still forwarding `9081` → `4398`). Hermes `/pair` and the phone link work without opening the desktop GUI.
+
+Opening LearnHarness later hands off: the background process stops and relaunches as the desktop app on the same data directory (one owner of the ports and files). Closing the desktop window returns to the background server while Mobile Access and the sign-in entry stay on. An explicit Quit or SIGTERM stays a quit.
+
+Disabling Mobile Access removes the sign-in entry. With Mobile Access off, a leftover `--background` start exits immediately.
+
+Source checkouts need a built standalone server for login start without `LH_DEV_URL` (`npm run build` and `node scripts/build-server.mjs`), or run a packaged build. After building, probe the lifecycle with:
+
+```sh
+node scripts/smoke-mobile-background.mjs
+```
+
+That smoke uses a scratch profile and free ports so it never meets a running install.
 
 ### Earlier HTTPS link
 

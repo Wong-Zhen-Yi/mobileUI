@@ -25,7 +25,7 @@ export function MobileAccessSettings() {
 		if (await copyText(value)) setCopied(label); else setError("Could not copy. Select and copy the text below.");
 	};
 	return <SettingsGroup label="Mobile Access" testid="mobile-access-settings">
-		<SettingsRow label="Use LearnHarness on your iPhone" hint="Your PC runs the models and keeps your learning data. Keep the desktop app open and Tailscale connected on both devices.">
+		<SettingsRow label="Use LearnHarness on your iPhone" hint="Your PC runs the models and keeps your learning data. Enabling this also starts a no-window phone server when you sign in on Linux or Windows. Tailscale must stay connected on both devices.">
 			<Toggle checked={status?.enabled ?? false} disabled={busy || !status?.available} label="Enable Mobile Access" onChange={enabled => { void command("enable", { enabled }); }} />
 		</SettingsRow>
 		<p role="status" className="text-xs text-muted-foreground">{status?.message ?? "Checking Mobile Access…"}</p>
